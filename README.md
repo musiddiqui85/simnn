@@ -14,7 +14,7 @@ to dimensional temperatures. The repository includes all principal comparators (
 group-space coverage diagnostic (`coverage.py`) and inference-timing benchmarks (`inference_timing.py`).
 
 The packed datasets, trained model checkpoints (`model.pt`) and source data are archived on Zenodo:
-**[Zenodo DOI to be added]**.
+https://doi.org/10.5281/zenodo.24854956.
 
 ## Repository contents
 
