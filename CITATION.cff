@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software or its data, please cite the paper below."
+title: "simnn: similarity-informed recurrent neural surrogates for solar process-heat plants"
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/musiddiqui85/simnn"
+url: "https://github.com/musiddiqui85/simnn"
+authors:
+  - family-names: Siddiqui
+    given-names: M. Usama
+  - family-names: Zubair
+    given-names: Syed M.
+preferred-citation:
+  type: article
+  title: "Similarity-informed recurrent neural surrogates for solar process-heat plants with stratified thermal storage"
+  authors:
+    - family-names: Siddiqui
+      given-names: M. Usama
+    - family-names: Zubair
+      given-names: Syed M.
+  journal: "Energy Conversion and Management"
+  status: submitted
+  notes: "Submitted to Energy Conversion and Management"
