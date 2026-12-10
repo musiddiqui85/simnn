@@ -14,11 +14,15 @@ Screening workload: with --scan K (e.g. 10000), N-S evaluates K plant-years read
 (test_in plants, cycled), timed from array reads through host-to-device transfer, forward pass, annual solar
 fraction reduction, and the coverage distance d_NN / tau_90 of the N = 16,384 network: KD-tree on the
 standardized log10 groups of its n_fit fit plants, tau_90 from its n_val validation plants (coverage.py;
-no test plant enters it). The tree and tau_90 are built once beforehand and timed separately. --train-meta
-gives the meta.csv files of the pool (train_p1 and train_p2, or the merged train).
+no test plant enters it). The tree and tau_90 are built once beforehand and timed separately. On the GPU the
+groups and the exact nearest-neighbor distances to the fit plants are computed there as well (brute force,
+float64). --train-meta gives the meta.csv files of the pool (train_p1 and train_p2, or the merged train).
 
     python -m studies.similarity_nn.inference_timing --data outputs/similarity_nn --runs outputs/similarity_nn/runs_conv --out timing_out \
         --scan 10000 --train-meta outputs/similarity_nn/train_p1/meta.csv outputs/similarity_nn/train_p2/meta.csv
+
+GPU timings as reported in the paper: add --devices cuda. On a 4-GB GPU, run the scan in its own process with
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
 
 Writes scan.csv (one row per repeat and device) and scan_summary.csv.
 """
@@ -52,12 +56,12 @@ def parameters() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def timing(data: Path, runs: list[Path]) -> pd.DataFrame:
+def timing(data: Path, runs: list[Path], only: list[str] | None = None) -> pd.DataFrame:
     import torch
     from studies.similarity_nn.models import Surrogate
     from studies.similarity_nn.train import Packed
     d = Packed(data / "test_in" / "packed" if (data / "test_in" / "packed").exists() else data / "test_in")
-    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    devices = [x for x in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []) if not only or x in only]
     rows = []
     for rung in TIMED:
         run = next(r / f"{rung}_n{N_RUN}_s0" for r in runs if (r / f"{rung}_n{N_RUN}_s0" / "model.pt").exists())
@@ -101,7 +105,8 @@ SCAN_BATCH = 128
 SCAN_REPEATS = 3
 
 
-def scan(data: Path, runs: list[Path], train_meta: list[Path], count: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+def scan(data: Path, runs: list[Path], train_meta: list[Path], count: int,
+         only: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """End-to-end screening of `count` plant-years with N-S (see the module docstring)."""
     import torch
     from studies.similarity_nn import coverage
@@ -116,12 +121,16 @@ def scan(data: Path, runs: list[Path], train_meta: list[Path], count: int) -> tu
     setup_s = time.perf_counter() - t0
     run = next(r / f"NS_n{N_RUN}_s0" for r in runs if (r / f"NS_n{N_RUN}_s0" / "model.pt").exists())
     info = json.loads((run / "summary.json").read_text(encoding="utf-8"))
-    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    devices = [x for x in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []) if not only or x in only]
     rows = []
     for dev in devices:
         device = torch.device(dev)
         if dev == "cuda":
             torch.cuda.empty_cache()
+            # exact nearest-neighbor distance on the GPU by brute force against the standardized fit plants
+            # (the KD-tree's points), float64 as on the CPU
+            fit_pts = torch.as_tensor(np.asarray(tree.data), dtype=torch.float64, device=device)
+            scale_t = torch.as_tensor(scale, dtype=torch.float64, device=device)
         model = Surrogate(info["kind"], hidden=int(info.get("hidden", 128))).to(device)
         model.load_state_dict(torch.load(run / "model.pt", map_location=device))
         model.eval()
@@ -158,10 +167,14 @@ def scan(data: Path, runs: list[Path], train_meta: list[Path], count: int) -> tu
                     _fs = ((g * (t_del - t_m)).sum(1) / demand).cpu().numpy()
                     parts["fs_s"] += time.perf_counter() - t
                     t = time.perf_counter()
-                    # groups on the CPU from the host arrays (float64 on a 4-GB GPU fragments its memory)
-                    groups = encode(torch.as_tensor(arrays[0], dtype=torch.float64),
-                                    torch.as_tensor(arrays[1], dtype=torch.float64))[0].numpy()
-                    cover.append(tree.query(np.log10(groups) / scale)[0] / tau)
+                    if dev == "cuda":   # groups and nearest-neighbor distance on the GPU
+                        groups = encode(plant.double(), forcing.double())[0]
+                        dist = torch.cdist(torch.log10(groups) / scale_t, fit_pts).min(dim=1).values
+                        cover.append((dist / tau).cpu().numpy())
+                    else:   # groups on the CPU from the host arrays, KD-tree query
+                        groups = encode(torch.as_tensor(arrays[0], dtype=torch.float64),
+                                        torch.as_tensor(arrays[1], dtype=torch.float64))[0].numpy()
+                        cover.append(tree.query(np.log10(groups) / scale)[0] / tau)
                     parts["distance_s"] += time.perf_counter() - t
             total = time.perf_counter() - t_all
             if rep == 0:
@@ -191,6 +204,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--runs", type=Path, nargs="+", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--scan", type=int, default=0, help="also time an end-to-end scan of this many plant-years")
+    ap.add_argument("--devices", nargs="*", default=None, help="limit to these devices (cpu, cuda)")
     ap.add_argument("--train-meta", type=Path, nargs="*", default=[], help="meta.csv files of the N = 16,384 pool")
     ap.add_argument("--scan-only", action="store_true", help="skip the per-batch timing")
     args = ap.parse_args(argv)
@@ -199,11 +213,11 @@ def main(argv: list[str] | None = None) -> None:
     p.to_csv(args.out / "parameters.csv", index=False)
     print(p.to_string(index=False), flush=True)
     if not args.scan_only:
-        t = timing(args.data, args.runs)
+        t = timing(args.data, args.runs, args.devices)
         t.to_csv(args.out / "timing.csv", index=False)
         print(t.to_string(index=False))
     if args.scan:
-        frame, summary = scan(args.data, args.runs, args.train_meta, args.scan)
+        frame, summary = scan(args.data, args.runs, args.train_meta, args.scan, args.devices)
         frame.to_csv(args.out / "scan.csv", index=False)
         summary.to_csv(args.out / "scan_summary.csv", index=False)
         print(summary.to_string(index=False))
